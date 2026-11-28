@@ -136,7 +136,7 @@ impl ArtifactStore for LocalArtifactStore {
                 .await
                 .map_err(|e| AutoForgeError::Artifacts(format!("mkdir {parent:?}: {e}")))?;
         }
-        tokio::fs::write(&path, &data)
+        tokio::fs::write(&path, data)
             .await
             .map_err(|e| AutoForgeError::Artifacts(format!("write {key}: {e}")))?;
 

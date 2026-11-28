@@ -558,6 +558,14 @@ pub struct Project {
 }
 
 impl Project {
+    pub fn has_devops_plan(&self) -> bool {
+        self.devops_plan.as_ref().is_some_and(|d| d.has_content())
+            || self
+                .accumulated_artifacts
+                .iter()
+                .any(|a| a.name.starts_with("devops_plan"))
+    }
+
     /// 전체 파이프라인 진행률 (0–100)
     pub fn progress_percent(&self) -> u8 {
         let total = StageId::all().len() as u32;
@@ -723,7 +731,7 @@ impl From<&Project> for ProjectView {
             pr_url,
             merge_status,
             github_repo,
-            has_devops_plan: p.devops_plan.as_ref().is_some_and(|d| d.has_content()),
+            has_devops_plan: p.has_devops_plan(),
             daily_log_count: p.daily_logs.len(),
             programming_language: p.programming_language.map(|l| l.as_str().to_string()),
             resolved_language: p.resolved_language.map(|l| l.as_str().to_string()),

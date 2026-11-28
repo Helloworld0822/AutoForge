@@ -226,77 +226,100 @@ pub fn apply_stage_output(
     Ok(PipelineOutcome::Continue)
 }
 
-pub async fn prepare_project_inputs(app: &App, project: &mut Project) -> Result<()> {
-    let project_id = project.id.0;
-
-    if let Some(pdf) = &project.pdf_bytes {
-        let pdf_key = format!("projects/{project_id}/plan.pdf");
-        app.artifacts
-            .put(
-                pdf_key.as_str(),
-                Bytes::from(pdf.clone()),
-                "application/pdf",
-            )
-            .await?;
-        if project.accumulated_artifacts.is_empty() {
-            project.accumulated_artifacts.push(ArtifactRef {
-                name: "plan.pdf".into(),
-                key: pdf_key.clone(),
-                uri: app.artifacts.uri_for(&pdf_key),
-                content_type: "application/pdf".into(),
-                sha256: None,
-            });
-        }
-        // Redis 등 영속 저장소에 대용량 바이너리를 중복 저장하지 않도록 정리
-        project.pdf_bytes = None;
-    }
-
-    if let Some(devops) = &project.devops_plan {
-        if devops.has_content() {
-            let storage_name = devops_storage_name(devops);
-            let key = format!("projects/{project_id}/{storage_name}");
-
-            let (bytes, content_type) = if let Some(b) = &devops.bytes {
-                (
-                    Bytes::from(b.clone()),
-                    devops
-                        .content_type
-                        .clone()
-                        .unwrap_or_else(|| "application/octet-stream".into()),
-                )
-            } else if let Some(text) = &devops.text {
-                if text.trim().is_empty() {
-                    return Ok(());
-                }
-                (Bytes::from(text.clone()), "text/markdown".into())
+async fn store_input(
+    app: &App,
+    refs: &mut Vec<ArtifactRef>,
+    project_id: Uuid,
+    name: &str,
+    data: &mut Option<Vec<u8>>,
+    content_type: &str,
+) -> Result<()> {
+    let Some(raw) = data.take() else {
+        return Ok(());
+    };
+    let bytes = Bytes::from(raw);
+    let key = format!("projects/{project_id}/{name}");
+    match app.artifacts.put(&key, bytes.clone(), content_type).await {
+        Ok(mut artifact) => {
+            artifact.name = name.to_owned();
+            if let Some(existing) = refs.iter_mut().find(|a| a.key == key) {
+                *existing = artifact;
             } else {
-                return Ok(());
-            };
-
-            app.artifacts
-                .put(key.as_str(), bytes, &content_type)
-                .await?;
-            project.accumulated_artifacts.push(ArtifactRef {
-                name: storage_name.clone(),
-                key: key.clone(),
-                uri: app.artifacts.uri_for(&key),
-                content_type,
-                sha256: None,
-            });
+                refs.push(artifact);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            *data = Some(bytes.into());
+            Err(error)
         }
     }
-
-    // DevOps 계획서 원본 바이트도 아티팩트 스토어에만 유지 (Project 저장 시 중복 방지)
-    if let Some(devops) = project.devops_plan.as_mut() {
-        devops.bytes = None;
-    }
-
-    Ok(())
 }
 
-#[allow(dead_code)]
+pub async fn prepare_project_inputs(app: &App, project: &mut Project) -> Result<bool> {
+    let project_id = project.id.0;
+    let changed = project.pdf_bytes.is_some();
+    if changed {
+        store_input(
+            app,
+            &mut project.accumulated_artifacts,
+            project_id,
+            "plan.pdf",
+            &mut project.pdf_bytes,
+            "application/pdf",
+        )
+        .await?;
+    }
+    let Some(devops) = &mut project.devops_plan else {
+        return Ok(changed);
+    };
+    if devops.bytes.is_none() && devops.text.is_none() {
+        return Ok(changed);
+    }
+    if devops.bytes.as_ref().is_some_and(|b| !b.is_empty()) {
+        let name = devops_storage_name(devops);
+        store_input(
+            app,
+            &mut project.accumulated_artifacts,
+            project_id,
+            &name,
+            &mut devops.bytes,
+            devops
+                .content_type
+                .as_deref()
+                .unwrap_or("application/octet-stream"),
+        )
+        .await?;
+    } else if !project
+        .accumulated_artifacts
+        .iter()
+        .any(|a| a.name.starts_with("devops_plan"))
+    {
+        // Legacy records can retain secondary text after their file was stored.
+        if let Some(text) = devops.text.take().filter(|s| !s.trim().is_empty()) {
+            let mut data = Some(text.into_bytes());
+            if let Err(error) = store_input(
+                app,
+                &mut project.accumulated_artifacts,
+                project_id,
+                "devops_plan.md",
+                &mut data,
+                "text/markdown",
+            )
+            .await
+            {
+                devops.text = data.map(|b| String::from_utf8(b).expect("original UTF-8 text"));
+                return Err(error);
+            }
+        }
+    }
+    devops.bytes = None;
+    devops.text = None;
+    Ok(true)
+}
+
 pub async fn prepare_project_pdf(app: &App, project: &mut Project) -> Result<()> {
-    prepare_project_inputs(app, project).await
+    prepare_project_inputs(app, project).await.map(|_| ())
 }
 
 fn devops_storage_name(devops: &crate::domain::DevopsPlanInput) -> String {
@@ -481,10 +504,11 @@ pub async fn run_inline(app: std::sync::Arc<App>, project_id: Uuid) -> Result<()
     let is_fresh = project.stages.get(&StageId::Ingest) != Some(&StageState::Completed);
 
     if is_fresh {
-        project.state = PipelineState::Running;
-        app.store.save(&project).await?;
-        prepare_project_pdf(&app, &mut project).await?;
-        app.store.save(&project).await?;
+        let inputs_prepared = prepare_project_inputs(&app, &mut project).await?;
+        if inputs_prepared || project.state != PipelineState::Running {
+            project.state = PipelineState::Running;
+            app.store.save(&project).await?;
+        }
 
         if let Some(slack) = &app.slack {
             if let Ok(Some(ts)) = slack.notify_project_created(&project).await {
@@ -702,4 +726,125 @@ pub async fn run_inline(app: std::sync::Arc<App>, project_id: Uuid) -> Result<()
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{DevopsPlanInput, ProjectView};
+
+    #[tokio::test]
+    async fn prepare_inputs_preserves_uploads_across_partial_failure_and_retry() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut config = crate::Config::from_env();
+        config.artifacts_dir = dir.display().to_string();
+        let app = App::new(config).await.unwrap();
+        let mut project = app
+            .create_project(None, None, None, Default::default(), Default::default())
+            .await;
+        let project_dir = dir.join("projects").join(project.id.0.to_string());
+        let file = project_dir.join("devops_plan.yaml");
+        std::fs::create_dir_all(&file).unwrap(); // force a write failure after the PDF succeeds
+        project.pdf_bytes = Some(b"%PDF".to_vec());
+        project.devops_plan = Some(DevopsPlanInput {
+            filename: Some("infra.yaml".into()),
+            bytes: Some(b"file".to_vec()),
+            text: Some("secondary".into()),
+            ..Default::default()
+        });
+        assert!(prepare_project_inputs(&app, &mut project).await.is_err());
+        assert!(project.pdf_bytes.is_none());
+        assert_eq!(project.accumulated_artifacts.len(), 1);
+        assert_eq!(
+            std::fs::read(project_dir.join("plan.pdf")).unwrap(),
+            b"%PDF"
+        );
+        assert_eq!(
+            project.devops_plan.as_ref().unwrap().bytes.as_deref(),
+            Some(b"file".as_slice())
+        );
+
+        std::fs::remove_dir(&file).unwrap();
+        assert!(prepare_project_inputs(&app, &mut project).await.unwrap());
+        assert!(ProjectView::from(&project).has_devops_plan);
+        assert!(!project.devops_plan.as_ref().unwrap().has_content());
+        assert_eq!(std::fs::read(&file).unwrap(), b"file");
+        // Reproduce a legacy record retaining the unused text beside a file ref.
+        project.devops_plan.as_mut().unwrap().text = Some("secondary".into());
+        assert!(prepare_project_inputs(&app, &mut project).await.unwrap());
+        assert!(!prepare_project_inputs(&app, &mut project).await.unwrap());
+        assert_eq!(project.accumulated_artifacts.len(), 2);
+        assert_eq!(std::fs::read(file).unwrap(), b"file");
+        project.pdf_bytes = Some(b"replacement".to_vec());
+        assert!(prepare_project_inputs(&app, &mut project).await.unwrap());
+        assert_eq!(project.accumulated_artifacts.len(), 2);
+        assert_eq!(
+            std::fs::read(project_dir.join("plan.pdf")).unwrap(),
+            b"replacement"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepare_inputs_text_restored_after_write_failure() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut config = crate::Config::from_env();
+        config.artifacts_dir = dir.display().to_string();
+        let app = App::new(config).await.unwrap();
+        let mut project = app
+            .create_project(None, None, None, Default::default(), Default::default())
+            .await;
+        let file = dir
+            .join("projects")
+            .join(project.id.0.to_string())
+            .join("devops_plan.md");
+        std::fs::create_dir_all(&file).unwrap();
+        let text = "  배포 계획  ";
+        project.devops_plan = Some(DevopsPlanInput {
+            text: Some(text.into()),
+            ..Default::default()
+        });
+        assert!(prepare_project_inputs(&app, &mut project).await.is_err());
+        assert_eq!(
+            project.devops_plan.as_ref().unwrap().text.as_deref(),
+            Some(text)
+        );
+        std::fs::remove_dir(&file).unwrap();
+        assert!(prepare_project_inputs(&app, &mut project).await.unwrap());
+        assert!(!prepare_project_inputs(&app, &mut project).await.unwrap());
+        assert!(project.devops_plan.as_ref().unwrap().text.is_none());
+        assert_eq!(project.accumulated_artifacts.len(), 1);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepare_inputs_uses_markdown_text_when_uploaded_pdf_is_empty() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut config = crate::Config::from_env();
+        config.artifacts_dir = dir.display().to_string();
+        let app = App::new(config).await.unwrap();
+        let mut project = app.new_project(None, None, None, Default::default(), Default::default());
+        project.devops_plan = Some(DevopsPlanInput {
+            filename: Some("infra.pdf".into()),
+            content_type: Some("application/pdf".into()),
+            bytes: Some(Vec::new()),
+            text: Some("# deploy".into()),
+        });
+
+        assert!(prepare_project_inputs(&app, &mut project).await.unwrap());
+        assert!(!prepare_project_inputs(&app, &mut project).await.unwrap());
+        assert_eq!(project.accumulated_artifacts.len(), 1);
+        let artifact = &project.accumulated_artifacts[0];
+        assert_eq!(artifact.name, "devops_plan.md");
+        assert_eq!(artifact.content_type, "text/markdown");
+        let bytes = app.artifacts.get(&artifact.key).await.unwrap();
+        let ingested =
+            crate::services::ingest::ingest_devops_file(&bytes, Some(&artifact.name)).unwrap();
+        assert_eq!(ingested.raw_text, "# deploy");
+        assert_eq!(ingested.format, "markdown");
+        assert!(project.has_devops_plan());
+        assert!(!project.devops_plan.as_ref().unwrap().has_content());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

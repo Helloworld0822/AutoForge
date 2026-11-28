@@ -133,8 +133,27 @@ impl App {
         language_mode: crate::domain::LanguageMode,
         model_config: crate::domain::PipelineModelConfig,
     ) -> Project {
+        let project = self.new_project(
+            name,
+            repo_url,
+            programming_language,
+            language_mode,
+            model_config,
+        );
+        let _ = self.store.save(&project).await;
+        project
+    }
+
+    pub(crate) fn new_project(
+        &self,
+        name: Option<String>,
+        repo_url: Option<String>,
+        programming_language: Option<crate::domain::ProgrammingLanguage>,
+        language_mode: crate::domain::LanguageMode,
+        model_config: crate::domain::PipelineModelConfig,
+    ) -> Project {
         let id = ProjectId::new();
-        let project = Project {
+        Project {
             id: id.clone(),
             name,
             repo_url,
@@ -156,9 +175,7 @@ impl App {
             created_at: chrono::Utc::now(),
             daily_logs: HashMap::new(),
             model_config,
-        };
-        let _ = self.store.save(&project).await;
-        project
+        }
     }
 
     pub async fn get_project(&self, id: uuid::Uuid) -> Option<Project> {

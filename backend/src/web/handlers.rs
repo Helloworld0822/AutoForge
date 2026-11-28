@@ -12,7 +12,7 @@ use crate::services::daily_log_notify::record_daily_event;
 use crate::services::github::ensure_project_repo;
 use crate::services::health::{self, HealthReport};
 use crate::services::pipeline::engine::{
-    prepare_pipeline_restart, resume_project_pipeline, run_inline,
+    prepare_pipeline_restart, prepare_project_inputs, resume_project_pipeline, run_inline,
     submit_architecture_answers as apply_architecture_answers,
 };
 use crate::services::pipeline::start_project_mq;
@@ -197,7 +197,9 @@ pub async fn create_project(
                 }
             }
             "devops_plan_text" | "devops_text" => {
-                devops_plan.text = Some(String::from_utf8_lossy(&data).to_string());
+                devops_plan.text = Some(String::from_utf8(data).unwrap_or_else(|error| {
+                    String::from_utf8_lossy(error.as_bytes()).into_owned()
+                }));
             }
             "devops_plan" | "devops" | "devops_file" => {
                 devops_plan.bytes = Some(data);
@@ -260,18 +262,30 @@ pub async fn create_project(
         ));
     }
 
-    let mut project = app
-        .create_project(
-            name,
-            repo_url,
-            programming_language,
-            language_mode,
-            model_config,
-        )
-        .await;
+    let mut project = app.new_project(
+        name,
+        repo_url,
+        programming_language,
+        language_mode,
+        model_config,
+    );
     project.pdf_bytes = Some(pdf);
     if devops_plan.has_content() {
         project.devops_plan = Some(devops_plan);
+    }
+    let project_id = project.id.0;
+    if let Err(error) = prepare_project_inputs(&app, &mut project).await {
+        let dir = app
+            .media
+            .base_dir()
+            .join("projects")
+            .join(project_id.to_string());
+        if let Err(cleanup) = tokio::fs::remove_dir_all(dir).await {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%project_id, error = %cleanup, "failed to clean up project inputs");
+            }
+        }
+        return Err(error);
     }
 
     // GitHub 프라이빗 레포 자동 생성 (repo_url 미지정 시). 실패해도 프로젝트 생성은 계속한다.
@@ -285,7 +299,6 @@ pub async fn create_project(
     }
 
     project.state = PipelineState::Running;
-    let project_id = project.id.0;
     app.store.save(&project).await?;
 
     if app.config.message_queue_enabled() && app.queue.is_some() {
@@ -317,7 +330,7 @@ pub async fn create_project(
             .and_then(|m| m.get("auto_created"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
-        "has_devops_plan": project.devops_plan.as_ref().is_some_and(|d| d.has_content()),
+        "has_devops_plan": project.has_devops_plan(),
         "programming_language": project.programming_language.map(|l| l.as_str()),
         "language_mode": project.language_mode,
         "model_config": project.model_config,
@@ -618,4 +631,50 @@ pub async fn serve_media(
         .content_type(content_type)
         .insert_header((header::CACHE_CONTROL, "public, max-age=31536000, immutable"))
         .body(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[actix_web::test]
+    async fn create_cleans_up_pdf_if_devops_artifact_write_fails() {
+        let mut config = crate::Config::from_env();
+        config.artifacts_dir = std::env::temp_dir()
+            .join(Uuid::new_v4().to_string())
+            .display()
+            .to_string();
+        let app = web::Data::new(App::new(config).await.unwrap().shared());
+        let api = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(app.clone())
+                .route("/projects", web::post().to(create_project)),
+        )
+        .await;
+        let filename = format!("devops_plan.{}", "x".repeat(256));
+        let payload = format!(
+            "--upload\r\nContent-Disposition: form-data; name=\"plan\"\r\n\r\n%PDF-1.4\r\n\
+             --upload\r\nContent-Disposition: form-data; name=\"devops\"; filename=\"{filename}\"\r\n\r\nplan\r\n--upload--\r\n"
+        );
+        let request = actix_web::test::TestRequest::post()
+            .uri("/projects")
+            .insert_header((header::CONTENT_TYPE, "multipart/form-data; boundary=upload"))
+            .set_payload(payload)
+            .to_request();
+        let response = actix_web::test::call_service(&api, request).await;
+        assert_eq!(
+            response.status(),
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+        assert!(body["error"].as_str().unwrap().contains(&filename));
+        assert!(app.store.list().await.unwrap().is_empty());
+        let mut dirs = tokio::fs::read_dir(app.media.base_dir().join("projects"))
+            .await
+            .unwrap();
+        assert!(dirs.next_entry().await.unwrap().is_none());
+        tokio::fs::remove_dir_all(app.media.base_dir())
+            .await
+            .unwrap();
+    }
 }

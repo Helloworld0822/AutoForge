@@ -95,11 +95,7 @@ pub fn render_markdown(project: &Project, log: &DailyLog) -> String {
             project.repo_url.as_deref().unwrap_or("-")
         ));
     }
-    if project
-        .devops_plan
-        .as_ref()
-        .is_some_and(|d| d.has_content())
-    {
+    if project.has_devops_plan() {
         md.push_str("**DevOps 계획서:** 포함  \n");
     }
     md.push('\n');
