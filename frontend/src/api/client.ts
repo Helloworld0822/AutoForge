@@ -126,12 +126,12 @@ export async function logout(): Promise<void> {
   await request('/v1/auth/logout', { method: 'POST' });
 }
 
-export async function listProjects(): Promise<Project[]> {
-  return request<Project[]>('/v1/projects');
+export async function listProjects(signal?: AbortSignal): Promise<Project[]> {
+  return request<Project[]>('/v1/projects', { signal });
 }
 
-export async function getProject(id: string): Promise<ProjectDetail> {
-  return request<ProjectDetail>(`/v1/projects/${id}`);
+export async function getProject(id: string, signal?: AbortSignal): Promise<ProjectDetail> {
+  return request<ProjectDetail>(`/v1/projects/${id}`, { signal });
 }
 
 export async function listModels(): Promise<ModelsListResponse> {

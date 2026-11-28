@@ -1,55 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useMemo } from 'react';
 import { getProject } from '../api/client';
 import { subscribeProjectWebSocket } from '../api/ws';
-import type { ProjectDetail } from '../types';
+import { useLiveSnapshot } from './useLiveSnapshot';
 
 export function useProject(id: string | undefined) {
-  const [project, setProject] = useState<ProjectDetail | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const wsActive = useRef(false);
+  const source = useMemo(() => id ? {
+    load: getProject.bind(null, id),
+    subscribe: subscribeProjectWebSocket.bind(null, id),
+  } : null, [id]);
 
-  const refresh = useCallback(async () => {
-    if (!id) return;
-    try {
-      const data = await getProject(id);
-      setProject(data);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load project');
-    } finally {
-      setLoading(false);
-    }
-  }, [id]);
-
-  useEffect(() => {
-    if (!id) return;
-
-    setLoading(true);
-    refresh();
-
-    if (typeof WebSocket === 'undefined') {
-      return;
-    }
-
-    wsActive.current = true;
-    const cleanup = subscribeProjectWebSocket(
-      id,
-      (data) => {
-        setProject(data);
-        setError(null);
-        setLoading(false);
-      },
-      () => {
-        wsActive.current = false;
-      },
-    );
-
-    return () => {
-      cleanup();
-      wsActive.current = false;
-    };
-  }, [id, refresh]);
-
-  return { project, loading, error, refresh };
+  const { data: project, ...status } = useLiveSnapshot(source, 'Failed to load project');
+  return { project, ...status };
 }

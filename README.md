@@ -148,6 +148,8 @@ Markdown에 연결된 스크립트·외부 스킬을 설치하지 않으며 실�
 | GET | `/v1/images` | 업로드된 이미지 목록 (최신순) | ✅ |
 | GET | `/media/{filename}` | 업로드된 이미지 직접 서빙 (공유/임베드용) | ❌ |
 
+대시보드의 목록과 상세 화면은 WebSocket으로 첫 상태를 받습니다. 연결이 실패하거나 2초 안에 첫 상태를 받지 못하면 REST로 조회합니다. API 키를 설정한 브라우저는 WebSocket 핸드셰이크의 서브프로토콜 헤더로 키를 전달하고, 서버는 응답에서 `autoforge.v1`을 선택합니다.
+
 스토어나 RabbitMQ 점검이 실패하면 `/ready`는 HTTP 503을 반환합니다. 설정된 OmniRoute, Stitch, Figma API만 느리거나 실패하면 해당 항목을 `degraded`로 표시하고 HTTP 200을 반환합니다.
 
 Compose 환경에서는 nginx가 `/v1`, `/health`, `/ready`, `/media`를 `api:8080`으로 프록시합니다.

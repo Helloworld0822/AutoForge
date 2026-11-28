@@ -48,8 +48,13 @@ function connectWebSocket(
   let retryMs = 1000;
 
   const connect = () => {
-    if (closed) return;
-    ws = new WebSocket(buildWebSocketUrl(path), protocols);
+    try {
+      ws = new WebSocket(buildWebSocketUrl(path), protocols);
+    } catch {
+      // A missing or blocked WebSocket API can fail before firing any events.
+      onDisconnect?.();
+      return;
+    }
 
     ws.onopen = () => {
       retryMs = 1000;
@@ -57,7 +62,7 @@ function connectWebSocket(
 
     ws.onmessage = (event) => {
       const msg = parseMessage(String(event.data));
-      if (msg) onMessage(msg);
+      if (!closed && msg) onMessage(msg);
     };
 
     ws.onerror = () => {
@@ -65,17 +70,19 @@ function connectWebSocket(
     };
 
     ws.onclose = () => {
-      onDisconnect?.();
       if (closed) return;
-      window.setTimeout(connect, retryMs);
+      onDisconnect?.();
+      timer = window.setTimeout(connect, retryMs);
       retryMs = Math.min(retryMs * 2, 15000);
     };
   };
 
-  connect();
+  // Defer opening so an immediately cleaned-up effect sends no handshake.
+  let timer = window.setTimeout(connect, 0);
 
   return () => {
     closed = true;
+    window.clearTimeout(timer);
     ws?.close();
   };
 }
@@ -86,7 +93,7 @@ export function subscribeProjectWebSocket(
   onDisconnect?: () => void,
 ): () => void {
   return connectWebSocket(
-    `/v1/projects/${id}/ws`,
+    `/v1/projects/${id}/ws?follow=true`,
     (msg) => {
       if (msg.type === 'project') onUpdate(msg.data);
     },
