@@ -156,6 +156,7 @@ impl StitchTokenProvider {
             Some(static_token.trim().to_string())
         };
 
+        let allow_gcloud_fallback = allow_gcloud_fallback && gcloud_available();
         let resolved_project = quota_project.or_else(|| {
             adc_path
                 .as_deref()
@@ -194,9 +195,7 @@ impl StitchTokenProvider {
     }
 
     pub fn can_provide_token(&self) -> bool {
-        self.static_token.is_some()
-            || self.adc_path.is_some()
-            || (self.allow_gcloud_fallback && gcloud_available())
+        self.static_token.is_some() || self.adc_path.is_some() || self.allow_gcloud_fallback
     }
 
     pub async fn access_token(&self, force_refresh: bool) -> Result<String> {
@@ -359,12 +358,8 @@ impl StitchTokenProvider {
     }
 
     async fn refresh_from_gcloud(&self) -> Result<CachedToken> {
-        if !gcloud_available() {
-            return Err(AutoForgeError::StitchApi("gcloud CLI not found".into()));
-        }
-
         let mut cmd = tokio::process::Command::new("gcloud");
-        cmd.args([
+        cmd.kill_on_drop(true).args([
             "auth",
             "application-default",
             "print-access-token",

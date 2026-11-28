@@ -134,7 +134,7 @@ Markdown에 연결된 스크립트·외부 스킬을 설치하지 않으며 실�
 | Method | Path | 설명 | 인증 |
 |--------|------|------|------|
 | GET | `/health` | Liveness (프로세스 생존) | ❌ |
-| GET | `/ready` | Readiness (스토어/Redis/OmniRoute/Stitch 프로브) | ❌ |
+| GET | `/ready` | Readiness (스토어·큐·외부 API를 병렬 점검, 각 3초 제한) | ❌ |
 | POST | `/v1/projects` | PDF 업로드 + DevOps 계획서(선택) + 파이프라인 시작 | ✅ |
 | GET | `/v1/projects` | 프로젝트 목록 | ✅ |
 | GET | `/v1/projects/{id}` | 프로젝트 상세 | ✅ |
@@ -146,6 +146,8 @@ Markdown에 연결된 스크립트·외부 스킬을 설치하지 않으며 실�
 | POST | `/v1/images` | 이미지 업로드 (필드명: `image`) → 호스팅 URL 반환 | ✅ |
 | GET | `/v1/images` | 업로드된 이미지 목록 (최신순) | ✅ |
 | GET | `/media/{filename}` | 업로드된 이미지 직접 서빙 (공유/임베드용) | ❌ |
+
+스토어나 RabbitMQ 점검이 실패하면 `/ready`는 HTTP 503을 반환합니다. 설정된 OmniRoute, Stitch, Figma API만 느리거나 실패하면 해당 항목을 `degraded`로 표시하고 HTTP 200을 반환합니다.
 
 Compose 환경에서는 nginx가 `/v1`, `/health`, `/ready`, `/media`를 `api:8080`으로 프록시합니다.
 

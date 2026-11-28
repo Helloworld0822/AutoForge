@@ -93,7 +93,7 @@ impl StitchClient {
         })
     }
 
-    fn has_credentials(&self) -> bool {
+    pub(crate) fn has_credentials(&self) -> bool {
         !self.api_key.is_empty() || self.bearer.can_provide_token()
     }
 
