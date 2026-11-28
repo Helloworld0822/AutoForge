@@ -1,5 +1,5 @@
 use super::{ArcStore, ProjectStore};
-use crate::domain::{Project, ProjectView};
+use crate::domain::{Project, ProjectDetailView, ProjectView};
 use crate::error::Result;
 use crate::services::project_watch::ProjectWatch;
 use async_trait::async_trait;
@@ -32,6 +32,10 @@ impl ProjectStore for NotifyingStore {
 
     async fn list(&self) -> Result<Vec<Project>> {
         self.inner.list().await
+    }
+
+    async fn get_detail(&self, id: Uuid) -> Result<Option<ProjectDetailView>> {
+        self.inner.get_detail(id).await
     }
 
     async fn list_views(&self) -> Result<Vec<ProjectView>> {

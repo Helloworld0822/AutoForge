@@ -139,7 +139,7 @@ Markdown에 연결된 스크립트·외부 스킬을 설치하지 않으며 실�
 | GET | `/v1/projects` | 프로젝트 목록 | ✅ |
 | GET | `/v1/projects/{id}` | 프로젝트 상세 | ✅ |
 | GET | `/v1/projects/{id}/backend.hcl` | 확정된 백엔드 설계 다운로드 | ✅ |
-| GET | `/v1/projects/{id}/stream` | SSE 진행률 | ✅ |
+| GET | `/v1/projects/{id}/stream` | SSE 진행 상태. 현재 상태를 즉시 보내고, 이후 2초 간격으로 갱신하며 종료 상태에서 연결을 닫음 | ✅ |
 | POST | `/v1/projects/{id}/cancel` | 파이프라인 취소 | ✅ |
 | GET | `/v1/projects/{id}/daily-logs` | 일별 경과 목록 | ✅ |
 | GET | `/v1/projects/{id}/daily-logs/{date}` | 특정 날짜 MD 로그 | ✅ |

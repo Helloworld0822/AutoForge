@@ -1,7 +1,7 @@
 use crate::app::App;
 use crate::domain::{
     ArchitectureAnswerInput, DailyLogSummary, DevopsPlanInput, LanguageMode, PipelineModelConfig,
-    PipelineState, ProgrammingLanguage, ProjectDetailView, StageId,
+    PipelineState, ProgrammingLanguage, StageId,
 };
 use crate::error::{AutoForgeError, Result};
 use crate::services::artifacts::{
@@ -95,11 +95,12 @@ pub async fn list_projects(app: web::Data<Arc<App>>) -> Result<HttpResponse> {
 
 pub async fn get_project(app: web::Data<Arc<App>>, path: web::Path<Uuid>) -> Result<HttpResponse> {
     let id = path.into_inner();
-    let project = app
-        .get_project(id)
-        .await
+    let detail = app
+        .store
+        .get_detail(id)
+        .await?
         .ok_or_else(|| AutoForgeError::NotFound(format!("project {id}")))?;
-    Ok(HttpResponse::Ok().json(ProjectDetailView::from(&project)))
+    Ok(HttpResponse::Ok().json(detail))
 }
 
 pub async fn backend_design(
@@ -389,36 +390,38 @@ pub async fn stream_project(
     path: web::Path<Uuid>,
 ) -> Result<HttpResponse> {
     let id = path.into_inner();
-    if app.get_project(id).await.is_none() {
-        return Err(AutoForgeError::NotFound(format!("project {id}")));
-    }
+    let store = app.store.clone();
+    let first = store
+        .get_detail(id)
+        .await?
+        .ok_or_else(|| AutoForgeError::NotFound(format!("project {id}")))?;
 
-    let app = app.get_ref().clone();
-    let stream = stream::unfold((app, id, false), |(app, id, done)| async move {
-        if done {
-            return None;
-        }
-
-        let project = app.get_project(id).await?;
-        let view = ProjectDetailView::from(&project);
-        let body = format!(
-            "event: status\ndata: {}\n\n",
-            serde_json::to_string(&view).unwrap_or_default()
-        );
+    let stream = stream::try_unfold(Some((store, Some(first))), move |next| async move {
+        let Some((store, first)) = next else {
+            return Ok::<_, actix_web::Error>(None);
+        };
+        let view = match first {
+            Some(view) => view,
+            None => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let Some(view) = store.get_detail(id).await? else {
+                    return Ok(None);
+                };
+                view
+            }
+        };
 
         let terminal = matches!(
-            project.state,
+            view.view.state,
             PipelineState::Completed | PipelineState::Failed | PipelineState::Cancelled
         );
-
-        if !terminal {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-
-        Some((
-            Ok::<actix_web::web::Bytes, actix_web::Error>(actix_web::web::Bytes::from(body)),
-            (app, id, terminal),
-        ))
+        let mut body = b"event: status\ndata: ".to_vec();
+        serde_json::to_writer(&mut body, &view)?;
+        body.extend_from_slice(b"\n\n");
+        Ok(Some((
+            web::Bytes::from(body),
+            (!terminal).then_some((store, None)),
+        )))
     });
 
     Ok(HttpResponse::Ok()
@@ -635,6 +638,8 @@ pub async fn serve_media(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::body::MessageBody;
+    use futures_util::FutureExt;
 
     #[actix_web::test]
     async fn create_cleans_up_pdf_if_devops_artifact_write_fails() {
@@ -672,6 +677,50 @@ mod tests {
             .await
             .unwrap();
         assert!(dirs.next_entry().await.unwrap().is_none());
+        tokio::fs::remove_dir_all(app.media.base_dir())
+            .await
+            .unwrap();
+    }
+
+    #[actix_web::test]
+    async fn stream_emits_initial_status_immediately_and_samples_again_after_waiting() {
+        let mut config = crate::Config::from_env();
+        config.artifacts_dir = std::env::temp_dir()
+            .join(Uuid::new_v4().to_string())
+            .display()
+            .to_string();
+        let app = web::Data::new(App::new(config).await.unwrap().shared());
+        let mut project = app
+            .create_project(None, None, None, Default::default(), Default::default())
+            .await;
+        let response = stream_project(app.clone(), web::Path::from(project.id.0))
+            .await
+            .unwrap();
+        let mut body = Box::pin(response.into_body());
+        let mut frames = stream::poll_fn(move |cx| body.as_mut().poll_next(cx));
+        let status = |frame: web::Bytes| {
+            let json = frame
+                .strip_prefix(b"event: status\ndata: ")
+                .unwrap()
+                .strip_suffix(b"\n\n")
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(json).unwrap()["state"].clone()
+        };
+
+        project.state = PipelineState::Running;
+        app.store.save(&project).await.unwrap();
+        let first = frames
+            .next()
+            .now_or_never()
+            .expect("first status must be ready");
+        assert_eq!(status(first.unwrap().unwrap()), "pending");
+
+        let mut next = Box::pin(frames.next());
+        assert!(next.as_mut().now_or_never().is_none());
+        project.state = PipelineState::Cancelled;
+        app.store.save(&project).await.unwrap();
+        assert_eq!(status(next.await.unwrap().unwrap()), "cancelled");
+        assert!(frames.next().now_or_never().unwrap().is_none());
         tokio::fs::remove_dir_all(app.media.base_dir())
             .await
             .unwrap();

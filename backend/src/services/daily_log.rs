@@ -179,6 +179,49 @@ mod tests {
     }
 
     #[test]
+    fn recent_activity_preserves_stable_order_at_the_limit() {
+        let mut project = sample_project();
+        assert!(project.recent_activity(30).is_empty());
+        let base = project.created_at;
+        for day in ["first", "second"] {
+            let entries = (0..70)
+                .map(|i| DailyLogEntry {
+                    at: base + chrono::Duration::seconds(i % 7),
+                    event: "stage_finished".into(),
+                    stage: None,
+                    message: format!("{day}-{i}"),
+                    progress_percent: 0,
+                })
+                .collect();
+            project.daily_logs.insert(
+                day.into(),
+                DailyLog {
+                    date: day.into(),
+                    day_number: 1,
+                    entries,
+                    markdown: String::new(),
+                    updated_at: base,
+                },
+            );
+        }
+        let mut timeline: Vec<_> = project
+            .daily_logs
+            .values()
+            .flat_map(|d| &d.entries)
+            .collect();
+        timeline.sort_by_key(|e| e.at);
+        for limit in [0, 1, 30, 140, usize::MAX] {
+            let recent = project.recent_activity(limit);
+            assert!(recent
+                .iter()
+                .map(|e| &e.message)
+                .eq(timeline[timeline.len().saturating_sub(limit)..]
+                    .iter()
+                    .map(|e| &e.message)));
+        }
+    }
+
+    #[test]
     fn append_entry_builds_markdown() {
         let mut p = sample_project();
         let log = append_entry(

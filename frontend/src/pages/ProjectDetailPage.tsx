@@ -18,7 +18,7 @@ import {
   Server,
   StopCircle,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { StageId } from '../types';
 
 const stateLabel: Record<string, string> = {
@@ -36,6 +36,21 @@ const stateBadgeClass: Record<string, string> = {
   completed: 'text-success border-success/40',
   failed: 'text-error border-error/40',
 };
+
+function StageOutput({ stage, data }: { stage: string; data: unknown }) {
+  const [open, setOpen] = useState(false);
+  const formatted = useMemo(() => open ? JSON.stringify(data, null, 2) : '', [open, data]);
+
+  return (
+    <details
+      className="rounded-lg border border-border bg-bg px-3.5 py-2"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className="cursor-pointer text-sm font-medium">{stage}</summary>
+      {open && <pre className="mt-3 overflow-x-auto text-[0.7rem] text-muted">{formatted}</pre>}
+    </details>
+  );
+}
 
 export function ProjectDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -275,15 +290,7 @@ export function ProjectDetailPage() {
           <h3 className="mb-4 text-base font-medium">스테이지 출력</h3>
           <div className="grid gap-2">
             {Object.entries(outputs).map(([stage, data]) => (
-              <details
-                key={stage}
-                className="rounded-lg border border-border bg-bg px-3.5 py-2"
-              >
-                <summary className="cursor-pointer text-sm font-medium">{stage}</summary>
-                <pre className="mt-3 overflow-x-auto text-[0.7rem] text-muted">
-                  {JSON.stringify(data, null, 2)}
-                </pre>
-              </details>
+              <StageOutput key={`${project.id}-${stage}`} stage={stage} data={data} />
             ))}
           </div>
         </section>

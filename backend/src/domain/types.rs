@@ -612,17 +612,24 @@ impl Project {
 
     /// 최근 파이프라인 활동 (시간순, 최신 항목이 마지막)
     pub fn recent_activity(&self, limit: usize) -> Vec<DailyLogEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let mut entries: Vec<_> = self
             .daily_logs
             .values()
-            .flat_map(|log| log.entries.iter().cloned())
+            .flat_map(|log| &log.entries)
+            .enumerate()
             .collect();
-        entries.sort_by_key(|e| e.at);
-        if entries.len() > limit {
-            entries.split_off(entries.len() - limit)
-        } else {
-            entries
+        // The original position preserves timeline order when timestamps are equal.
+        let by_time = |(index, entry): &(usize, &DailyLogEntry)| (entry.at, *index);
+        let start = entries.len().saturating_sub(limit);
+        if start > 0 {
+            entries.select_nth_unstable_by_key(start, by_time);
         }
+        let recent = &mut entries[start..];
+        recent.sort_unstable_by_key(by_time);
+        recent.iter().map(|(_, entry)| (*entry).clone()).collect()
     }
 
     /// 가장 최근 실패 메시지 (daily log 기준)
@@ -749,6 +756,19 @@ pub struct ProjectDetailView {
     #[serde(flatten)]
     pub view: ProjectView,
     pub stage_outputs: HashMap<String, serde_json::Value>,
+}
+
+impl From<Project> for ProjectDetailView {
+    fn from(project: Project) -> Self {
+        Self {
+            view: ProjectView::from(&project),
+            stage_outputs: project
+                .stage_outputs
+                .into_iter()
+                .map(|(stage, output)| (stage.as_str().to_owned(), output))
+                .collect(),
+        }
+    }
 }
 
 impl From<&Project> for ProjectDetailView {
