@@ -636,7 +636,7 @@ impl Project {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityEntryView {
     pub at: DateTime<Utc>,
     pub event: String,
@@ -646,7 +646,7 @@ pub struct ActivityEntryView {
     pub progress_percent: u8,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectView {
     pub id: Uuid,
     pub name: Option<String>,
@@ -673,7 +673,7 @@ pub struct ProjectView {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StageStatusView {
     pub stage: StageId,
     pub status: StageState,

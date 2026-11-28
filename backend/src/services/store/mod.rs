@@ -1,4 +1,4 @@
-use crate::domain::Project;
+use crate::domain::{Project, ProjectView};
 use crate::error::Result;
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -16,6 +16,10 @@ pub trait ProjectStore: Send + Sync {
     async fn save(&self, project: &Project) -> Result<()>;
     async fn get(&self, id: Uuid) -> Result<Option<Project>>;
     async fn list(&self) -> Result<Vec<Project>>;
+
+    async fn list_views(&self) -> Result<Vec<ProjectView>> {
+        Ok(self.list().await?.iter().map(ProjectView::from).collect())
+    }
 }
 
 pub type ArcStore = std::sync::Arc<dyn ProjectStore>;

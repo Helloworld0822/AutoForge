@@ -1,5 +1,5 @@
 use super::ProjectStore;
-use crate::domain::Project;
+use crate::domain::{Project, ProjectView};
 use crate::error::Result;
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -36,5 +36,13 @@ impl ProjectStore for MemoryStore {
 
     async fn list(&self) -> Result<Vec<Project>> {
         Ok(self.projects.iter().map(|e| e.value().clone()).collect())
+    }
+
+    async fn list_views(&self) -> Result<Vec<ProjectView>> {
+        Ok(self
+            .projects
+            .iter()
+            .map(|entry| ProjectView::from(entry.value()))
+            .collect())
     }
 }

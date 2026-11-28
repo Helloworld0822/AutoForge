@@ -1,7 +1,7 @@
 use crate::app::App;
 use crate::domain::{
     ArchitectureAnswerInput, DailyLogSummary, DevopsPlanInput, LanguageMode, PipelineModelConfig,
-    PipelineState, ProgrammingLanguage, ProjectDetailView, ProjectView, StageId,
+    PipelineState, ProgrammingLanguage, ProjectDetailView, StageId,
 };
 use crate::error::{AutoForgeError, Result};
 use crate::services::artifacts::{
@@ -89,8 +89,7 @@ pub async fn ready(app: web::Data<Arc<App>>) -> HttpResponse {
 }
 
 pub async fn list_projects(app: web::Data<Arc<App>>) -> Result<HttpResponse> {
-    let projects = app.store.list().await?;
-    let views: Vec<ProjectView> = projects.iter().map(ProjectView::from).collect();
+    let views = app.store.list_views().await?;
     Ok(HttpResponse::Ok().json(views))
 }
 
