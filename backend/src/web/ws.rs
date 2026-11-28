@@ -1,9 +1,10 @@
 use crate::app::App;
-use crate::domain::{PipelineState, ProjectDetailView, ProjectView};
-use crate::services::project_watch::hash_json;
+use crate::domain::PipelineState;
+use crate::services::project_watch::{hash_text, WatchSubscription};
 use actix::prelude::*;
 use actix_web::{web, Error, HttpRequest, HttpResponse};
 use actix_web_actors::ws;
+use futures_util::stream;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,212 +18,156 @@ pub async fn projects_websocket(
     stream: web::Payload,
     app: web::Data<Arc<App>>,
 ) -> Result<HttpResponse, Error> {
-    let app = app.get_ref().clone();
-    let session = ProjectsWsSession::new(app);
-    ws::WsResponseBuilder::new(session, &req, stream)
-        .protocols(&[super::auth::WS_PROTOCOL])
-        .start()
+    start_session(req, stream, app.get_ref().clone(), None, false).await
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct ProjectWsQuery {
+    #[serde(default)]
+    follow: bool,
 }
 
 pub async fn project_websocket(
     req: HttpRequest,
     stream: web::Payload,
     path: web::Path<Uuid>,
+    query: web::Query<ProjectWsQuery>,
     app: web::Data<Arc<App>>,
 ) -> Result<HttpResponse, Error> {
-    let project_id = path.into_inner();
-    if app.get_project(project_id).await.is_none() {
+    start_session(
+        req,
+        stream,
+        app.get_ref().clone(),
+        Some(path.into_inner()),
+        query.follow,
+    )
+    .await
+}
+
+async fn start_session(
+    req: HttpRequest,
+    stream: web::Payload,
+    app: Arc<App>,
+    project_id: Option<Uuid>,
+    follow: bool,
+) -> Result<HttpResponse, Error> {
+    ws::handshake(&req)?;
+    // Register before reading, so saves during the initial snapshot remain queued.
+    let subscription = match project_id {
+        Some(id) => app.watch.subscribe(id).await?,
+        None => app.watch.subscribe_all().await?,
+    };
+    let Some(initial) = read_snapshot(&app, project_id).await? else {
         return Ok(HttpResponse::NotFound().json(json!({ "error": "project not found" })));
-    }
-
-    let app = app.get_ref().clone();
-    let session = ProjectWsSession::new(project_id, app);
-    ws::WsResponseBuilder::new(session, &req, stream)
-        .protocols(&[super::auth::WS_PROTOCOL])
-        .start()
-}
-
-struct ProjectsWsSession {
-    app: Arc<App>,
-    heartbeat: Instant,
-    last_hash: Option<u64>,
-}
-
-impl ProjectsWsSession {
-    fn new(app: Arc<App>) -> Self {
-        Self {
+    };
+    ws::WsResponseBuilder::new(
+        ProjectWsSession {
             app,
-            heartbeat: Instant::now(),
-            last_hash: None,
-        }
-    }
-
-    fn start_heartbeat(&self, ctx: &mut ws::WebsocketContext<Self>) {
-        ctx.run_interval(HEARTBEAT_INTERVAL, |act, ctx| {
-            if Instant::now().duration_since(act.heartbeat) > CLIENT_TIMEOUT {
-                ctx.stop();
-                return;
-            }
-            ctx.ping(b"");
-        });
-    }
-
-    fn spawn_watch(&mut self, ctx: &mut ws::WebsocketContext<Self>) {
-        let app = self.app.clone();
-        let addr = ctx.address();
-        actix::spawn(async move {
-            let mut watch = match app.watch.subscribe_all().await {
-                Ok(w) => w,
-                Err(_) => return,
-            };
-            while watch.next_any().await.is_some() {
-                addr.do_send(WatchTick);
-            }
-        });
-    }
-
-    fn push_projects(&mut self, ctx: &mut ws::WebsocketContext<Self>) {
-        let app = self.app.clone();
-        let addr = ctx.address();
-        actix::spawn(async move {
-            let projects = match app.store.list().await {
-                Ok(items) => items,
-                Err(_) => return,
-            };
-            let views: Vec<ProjectView> = projects.iter().map(ProjectView::from).collect();
-            addr.do_send(PushProjects(views));
-        });
-    }
-}
-
-struct ProjectWsSession {
-    project_id: Uuid,
-    app: Arc<App>,
-    heartbeat: Instant,
-    last_hash: Option<u64>,
-}
-
-impl ProjectWsSession {
-    fn new(project_id: Uuid, app: Arc<App>) -> Self {
-        Self {
             project_id,
-            app,
+            follow,
+            initial: Some((subscription, initial)),
             heartbeat: Instant::now(),
             last_hash: None,
-        }
-    }
-
-    fn start_heartbeat(&self, ctx: &mut ws::WebsocketContext<Self>) {
-        ctx.run_interval(HEARTBEAT_INTERVAL, |act, ctx| {
-            if Instant::now().duration_since(act.heartbeat) > CLIENT_TIMEOUT {
-                ctx.stop();
-                return;
-            }
-            ctx.ping(b"");
-        });
-    }
-
-    fn spawn_watch(&mut self, ctx: &mut ws::WebsocketContext<Self>) {
-        let app = self.app.clone();
-        let project_id = self.project_id;
-        let addr = ctx.address();
-        actix::spawn(async move {
-            let mut watch = match app.watch.subscribe(project_id).await {
-                Ok(w) => w,
-                Err(_) => return,
-            };
-            while watch.next_for(project_id).await.is_some() {
-                addr.do_send(WatchTick);
-            }
-        });
-    }
-
-    fn push_project(&mut self, ctx: &mut ws::WebsocketContext<Self>) {
-        let app = self.app.clone();
-        let project_id = self.project_id;
-        let addr = ctx.address();
-        actix::spawn(async move {
-            let Some(project) = app.get_project(project_id).await else {
-                return;
-            };
-            let view = ProjectDetailView::from(&project);
-            addr.do_send(PushProject {
-                view,
-                terminal: matches!(
-                    project.state,
-                    PipelineState::Completed | PipelineState::Failed | PipelineState::Cancelled
-                ),
-            });
-        });
-    }
+            refresh: RefreshState::Idle,
+        },
+        &req,
+        stream,
+    )
+    .protocols(&[super::auth::WS_PROTOCOL])
+    .start()
 }
 
-#[derive(Message)]
-#[rtype(result = "()")]
-struct WatchTick;
-
-#[derive(Message)]
-#[rtype(result = "()")]
-struct PushProjects(Vec<ProjectView>);
-
-#[derive(Message)]
-#[rtype(result = "()")]
-struct PushProject {
-    view: ProjectDetailView,
+struct Snapshot {
+    text: String,
     terminal: bool,
 }
 
-impl Actor for ProjectsWsSession {
-    type Context = ws::WebsocketContext<Self>;
-
-    fn started(&mut self, ctx: &mut Self::Context) {
-        self.start_heartbeat(ctx);
-        self.spawn_watch(ctx);
-        self.push_projects(ctx);
-    }
+async fn read_snapshot(app: &App, project_id: Option<Uuid>) -> crate::Result<Option<Snapshot>> {
+    let (payload, terminal) = match project_id {
+        Some(id) => {
+            let Some(detail) = app.store.get_detail(id).await? else {
+                return Ok(None);
+            };
+            let terminal = matches!(
+                detail.view.state,
+                PipelineState::Completed | PipelineState::Failed | PipelineState::Cancelled
+            );
+            (json!({ "type": "project", "data": detail }), terminal)
+        }
+        None => {
+            let projects = app.store.list_views().await?;
+            (json!({ "type": "projects", "data": projects }), false)
+        }
+    };
+    Ok(Some(Snapshot {
+        text: payload.to_string(),
+        terminal,
+    }))
 }
 
-impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for ProjectsWsSession {
-    fn handle(&mut self, msg: Result<ws::Message, ws::ProtocolError>, ctx: &mut Self::Context) {
-        match msg {
-            Ok(ws::Message::Ping(bytes)) => {
-                self.heartbeat = Instant::now();
-                ctx.pong(&bytes);
-            }
-            Ok(ws::Message::Pong(_)) => self.heartbeat = Instant::now(),
-            Ok(ws::Message::Text(text)) => {
-                self.heartbeat = Instant::now();
-                if text.trim() == r#"{"type":"refresh"}"# {
-                    self.push_projects(ctx);
-                }
-            }
-            Ok(ws::Message::Close(_)) => ctx.stop(),
-            _ => {}
+#[derive(PartialEq)]
+enum RefreshState {
+    Idle,
+    Reading,
+    ReadAgain,
+}
+
+struct ProjectWsSession {
+    app: Arc<App>,
+    project_id: Option<Uuid>,
+    follow: bool,
+    initial: Option<(WatchSubscription, Snapshot)>,
+    heartbeat: Instant,
+    last_hash: Option<u64>,
+    refresh: RefreshState,
+}
+
+impl ProjectWsSession {
+    fn send_snapshot(&mut self, snapshot: Snapshot, ctx: &mut ws::WebsocketContext<Self>) {
+        let hash = hash_text(&snapshot.text);
+        if self.last_hash != Some(hash) {
+            self.last_hash = Some(hash);
+            ctx.text(snapshot.text);
+        }
+        if snapshot.terminal && !self.follow {
+            ctx.close(Some(ws::CloseCode::Normal.into()));
+            ctx.stop();
         }
     }
-}
 
-impl Handler<WatchTick> for ProjectsWsSession {
-    type Result = ();
-
-    fn handle(&mut self, _: WatchTick, ctx: &mut Self::Context) {
-        self.push_projects(ctx);
-    }
-}
-
-impl Handler<PushProjects> for ProjectsWsSession {
-    type Result = ();
-
-    fn handle(&mut self, msg: PushProjects, ctx: &mut Self::Context) {
-        let payload = json!({ "type": "projects", "data": msg.0 });
-        let hash = hash_json(&payload);
-        if self.last_hash == Some(hash) {
+    fn refresh(&mut self, ctx: &mut ws::WebsocketContext<Self>) {
+        if self.refresh != RefreshState::Idle {
+            self.refresh = RefreshState::ReadAgain;
             return;
         }
-        self.last_hash = Some(hash);
-        if let Ok(text) = serde_json::to_string(&payload) {
-            ctx.text(text);
-        }
+        self.refresh = RefreshState::Reading;
+        let app = self.app.clone();
+        let project_id = self.project_id;
+        ctx.spawn(
+            async move { read_snapshot(&app, project_id).await }
+                .into_actor(self)
+                .map(|result, act, ctx| {
+                    let read_again = act.refresh == RefreshState::ReadAgain;
+                    act.refresh = RefreshState::Idle;
+                    match result {
+                        Ok(Some(snapshot)) => {
+                            act.send_snapshot(snapshot, ctx);
+                            if read_again && !ctx.state().stopping() {
+                                act.refresh(ctx);
+                            }
+                        }
+                        Ok(None) => {
+                            ctx.close(Some(ws::CloseCode::Normal.into()));
+                            ctx.stop();
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "WebSocket snapshot failed");
+                            ctx.close(Some(ws::CloseCode::Error.into()));
+                            ctx.stop();
+                        }
+                    }
+                }),
+        );
     }
 }
 
@@ -230,9 +175,41 @@ impl Actor for ProjectWsSession {
     type Context = ws::WebsocketContext<Self>;
 
     fn started(&mut self, ctx: &mut Self::Context) {
-        self.start_heartbeat(ctx);
-        self.spawn_watch(ctx);
-        self.push_project(ctx);
+        let (subscription, snapshot) = self.initial.take().expect("actor starts once");
+        self.send_snapshot(snapshot, ctx);
+        if ctx.state().stopping() {
+            return;
+        }
+        let project_id = self.project_id;
+        ctx.add_stream(stream::unfold(subscription, move |mut sub| async move {
+            match project_id {
+                Some(id) => sub.next_for(id).await?,
+                None => {
+                    sub.next_any().await?;
+                }
+            }
+            Some((WatchTick, sub))
+        }));
+        ctx.run_interval(HEARTBEAT_INTERVAL, |act, ctx| {
+            if act.heartbeat.elapsed() > CLIENT_TIMEOUT {
+                ctx.stop();
+                return;
+            }
+            ctx.ping(b"");
+        });
+    }
+}
+
+struct WatchTick;
+
+impl StreamHandler<WatchTick> for ProjectWsSession {
+    fn handle(&mut self, _: WatchTick, ctx: &mut Self::Context) {
+        self.refresh(ctx);
+    }
+
+    fn finished(&mut self, ctx: &mut Self::Context) {
+        ctx.close(Some(ws::CloseCode::Again.into()));
+        ctx.stop();
     }
 }
 
@@ -247,38 +224,11 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for ProjectWsSession 
             Ok(ws::Message::Text(text)) => {
                 self.heartbeat = Instant::now();
                 if text.trim() == r#"{"type":"refresh"}"# {
-                    self.push_project(ctx);
+                    self.refresh(ctx);
                 }
             }
-            Ok(ws::Message::Close(_)) => ctx.stop(),
+            Ok(ws::Message::Close(_)) | Err(_) => ctx.stop(),
             _ => {}
-        }
-    }
-}
-
-impl Handler<WatchTick> for ProjectWsSession {
-    type Result = ();
-
-    fn handle(&mut self, _: WatchTick, ctx: &mut Self::Context) {
-        self.push_project(ctx);
-    }
-}
-
-impl Handler<PushProject> for ProjectWsSession {
-    type Result = ();
-
-    fn handle(&mut self, msg: PushProject, ctx: &mut Self::Context) {
-        let payload = json!({ "type": "project", "data": msg.view });
-        let hash = hash_json(&payload);
-        if self.last_hash == Some(hash) {
-            return;
-        }
-        self.last_hash = Some(hash);
-        if let Ok(text) = serde_json::to_string(&payload) {
-            ctx.text(text);
-        }
-        if msg.terminal {
-            ctx.close(Some(ws::CloseCode::Normal.into()));
         }
     }
 }
