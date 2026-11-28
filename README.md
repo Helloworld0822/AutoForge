@@ -151,8 +151,8 @@ Markdown에 연결된 스크립트·외부 스킬을 설치하지 않으며 실�
 
 Compose 환경에서는 nginx가 `/v1`, `/health`, `/ready`, `/media`를 `api:8080`으로 프록시합니다.
 
-`API_KEY` 환경변수를 설정하면 `/v1/*`는 `Authorization: Bearer <API_KEY>` 헤더가 필요합니다.
-미설정 시 인증 없이 열려있으므로(로컬 개발 편의) **운영 환경에서는 반드시 설정하세요.**
+API 키로 REST를 호출할 때는 `Authorization: Bearer <API_KEY>` 헤더를 사용합니다. 세션 로그인을 구성한 대시보드는 로그인 쿠키로도 인증할 수 있습니다.
+운영 환경에서는 API 키 또는 세션 로그인을 설정하세요.
 `/media/{filename}`은 외부 공유·임베드를 위해 인증 없이 접근 가능합니다.
 
 ### 이미지 호스팅

@@ -2,7 +2,6 @@ use crate::app::App;
 use crate::domain::{PipelineState, ProjectDetailView, ProjectView};
 use crate::services::project_watch::hash_json;
 use actix::prelude::*;
-use actix_web::http::header;
 use actix_web::{web, Error, HttpRequest, HttpResponse};
 use actix_web_actors::ws;
 use serde_json::json;
@@ -13,43 +12,16 @@ use uuid::Uuid;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn ws_authorized(req: &HttpRequest, expected: &Option<String>) -> bool {
-    let Some(expected) = expected else {
-        return true;
-    };
-
-    if let Some(header) = req.headers().get(header::AUTHORIZATION) {
-        if let Ok(value) = header.to_str() {
-            if let Some(token) = value.strip_prefix("Bearer ") {
-                if token.trim() == expected.as_str() {
-                    return true;
-                }
-            }
-        }
-    }
-
-    req.query_string().split('&').any(|pair| {
-        pair.strip_prefix("access_token=")
-            .is_some_and(|token| token == expected)
-    })
-}
-
-fn unauthorized() -> HttpResponse {
-    HttpResponse::Unauthorized().json(json!({ "error": "unauthorized" }))
-}
-
 pub async fn projects_websocket(
     req: HttpRequest,
     stream: web::Payload,
     app: web::Data<Arc<App>>,
 ) -> Result<HttpResponse, Error> {
-    if !ws_authorized(&req, &app.config.api_key) {
-        return Ok(unauthorized());
-    }
-
     let app = app.get_ref().clone();
     let session = ProjectsWsSession::new(app);
-    ws::start(session, &req, stream)
+    ws::WsResponseBuilder::new(session, &req, stream)
+        .protocols(&[super::auth::WS_PROTOCOL])
+        .start()
 }
 
 pub async fn project_websocket(
@@ -58,10 +30,6 @@ pub async fn project_websocket(
     path: web::Path<Uuid>,
     app: web::Data<Arc<App>>,
 ) -> Result<HttpResponse, Error> {
-    if !ws_authorized(&req, &app.config.api_key) {
-        return Ok(unauthorized());
-    }
-
     let project_id = path.into_inner();
     if app.get_project(project_id).await.is_none() {
         return Ok(HttpResponse::NotFound().json(json!({ "error": "project not found" })));
@@ -69,7 +37,9 @@ pub async fn project_websocket(
 
     let app = app.get_ref().clone();
     let session = ProjectWsSession::new(project_id, app);
-    ws::start(session, &req, stream)
+    ws::WsResponseBuilder::new(session, &req, stream)
+        .protocols(&[super::auth::WS_PROTOCOL])
+        .start()
 }
 
 struct ProjectsWsSession {

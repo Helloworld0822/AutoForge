@@ -3,19 +3,23 @@ import type { Project, ProjectDetail } from '../types';
 const API_BASE = import.meta.env.VITE_API_URL ?? '';
 const API_KEY = import.meta.env.VITE_API_KEY as string | undefined;
 
+function webSocketProtocols(key: string | undefined): string[] {
+  if (!key) return [];
+  const bytes = new TextEncoder().encode(key);
+  const binary = Array.from(bytes, (byte) => String.fromCharCode(byte)).join('');
+  const token = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return ['autoforge.v1', `autoforge.key.${token}`];
+}
+
+const protocols = webSocketProtocols(API_KEY);
+
 export function buildWebSocketUrl(path: string): string {
   const origin =
     API_BASE ||
     `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
 
   const base = origin.replace(/^http/i, 'ws');
-  const url = new URL(path, base.endsWith('/') ? base : `${base}/`);
-
-  if (API_KEY) {
-    url.searchParams.set('access_token', API_KEY);
-  }
-
-  return url.toString();
+  return new URL(path, base.endsWith('/') ? base : `${base}/`).toString();
 }
 
 type WsMessage =
@@ -45,7 +49,7 @@ function connectWebSocket(
 
   const connect = () => {
     if (closed) return;
-    ws = new WebSocket(buildWebSocketUrl(path));
+    ws = new WebSocket(buildWebSocketUrl(path), protocols);
 
     ws.onopen = () => {
       retryMs = 1000;

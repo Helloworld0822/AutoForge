@@ -1,7 +1,7 @@
 use actix_web::middleware::from_fn;
 use actix_web::web;
 
-use super::auth::{auth_me, login, logout, require_auth};
+use super::auth::{auth_me, login, logout, require_auth, require_ws_auth};
 use super::estimates;
 use super::handlers;
 use super::ws;
@@ -15,6 +15,16 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             web::scope("/v1")
                 .route("/auth/login", web::post().to(login))
                 .route("/auth/me", web::get().to(auth_me))
+                .service(
+                    web::resource("/projects/ws")
+                        .wrap(from_fn(require_ws_auth))
+                        .route(web::get().to(ws::projects_websocket)),
+                )
+                .service(
+                    web::resource("/projects/{id}/ws")
+                        .wrap(from_fn(require_ws_auth))
+                        .route(web::get().to(ws::project_websocket)),
+                )
                 .service(
                     web::scope("")
                         .wrap(from_fn(require_auth))
@@ -41,7 +51,6 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                         )
                         .route("/projects", web::post().to(handlers::create_project))
                         .route("/projects", web::get().to(handlers::list_projects))
-                        .route("/projects/ws", web::get().to(ws::projects_websocket))
                         .route("/projects/{id}", web::get().to(handlers::get_project))
                         .route(
                             "/projects/{id}/architecture-answers",
@@ -51,7 +60,6 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                             "/projects/{id}/backend.hcl",
                             web::get().to(handlers::backend_design),
                         )
-                        .route("/projects/{id}/ws", web::get().to(ws::project_websocket))
                         .route(
                             "/projects/{id}/stream",
                             web::get().to(handlers::stream_project),

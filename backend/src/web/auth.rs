@@ -4,8 +4,10 @@ use actix_session::SessionExt;
 use actix_web::body::{EitherBody, MessageBody};
 use actix_web::cookie::Key;
 use actix_web::dev::{ServiceRequest, ServiceResponse};
+use actix_web::http::header;
 use actix_web::middleware::Next;
 use actix_web::{web, Error, HttpResponse};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -13,6 +15,7 @@ use subtle::ConstantTimeEq;
 
 pub const SESSION_AUTH_KEY: &str = "authenticated";
 pub const SESSION_USER_KEY: &str = "username";
+pub(super) const WS_PROTOCOL: &str = "autoforge.v1";
 
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
@@ -75,6 +78,41 @@ pub async fn require_auth<B: MessageBody + 'static>(
     req: ServiceRequest,
     next: Next<B>,
 ) -> Result<ServiceResponse<EitherBody<B>>, Error> {
+    authenticate(req, next, false).await
+}
+
+pub(super) async fn require_ws_auth<B: MessageBody + 'static>(
+    req: ServiceRequest,
+    next: Next<B>,
+) -> Result<ServiceResponse<EitherBody<B>>, Error> {
+    authenticate(req, next, true).await
+}
+
+fn ws_key_matches(req: &ServiceRequest, expected: &str) -> bool {
+    let Some(protocols) = req
+        .headers()
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let mut offers = protocols.split(',').map(str::trim);
+    if !offers.clone().any(|offer| offer == WS_PROTOCOL) {
+        return false;
+    }
+    offers
+        .find_map(|offer| offer.strip_prefix("autoforge.key."))
+        .is_some_and(|key| {
+            credentials_match(key, &URL_SAFE_NO_PAD.encode(expected))
+                && actix_web_actors::ws::handshake(req.request()).is_ok()
+        })
+}
+
+async fn authenticate<B: MessageBody + 'static>(
+    req: ServiceRequest,
+    next: Next<B>,
+    websocket: bool,
+) -> Result<ServiceResponse<EitherBody<B>>, Error> {
     let app = match req.app_data::<web::Data<Arc<App>>>() {
         Some(app) => app,
         None => return next.call(req).await.map(|res| res.map_into_left_body()),
@@ -97,12 +135,14 @@ pub async fn require_auth<B: MessageBody + 'static>(
     if let Some(expected_key) = app.config.api_key.as_deref() {
         let provided = req
             .headers()
-            .get(actix_web::http::header::AUTHORIZATION)
+            .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim);
 
-        if provided == Some(expected_key) {
+        if provided.is_some_and(|key| credentials_match(key, expected_key))
+            || (websocket && ws_key_matches(&req, expected_key))
+        {
             return next.call(req).await.map(|res| res.map_into_left_body());
         }
     }
@@ -180,7 +220,9 @@ pub async fn auth_me(app: web::Data<Arc<App>>, session: Session) -> HttpResponse
 
 #[cfg(test)]
 mod tests {
-    use super::verify_login;
+    use super::*;
+    use actix_session::{storage::CookieSessionStore, SessionMiddleware};
+    use actix_web::{http::StatusCode, test as aw_test};
 
     #[test]
     fn accepts_matching_credentials() {
@@ -195,5 +237,106 @@ mod tests {
     #[test]
     fn rejects_wrong_username() {
         assert!(!verify_login("other", "secret", "admin", "secret"));
+    }
+
+    fn upgrade(path: &str) -> aw_test::TestRequest {
+        aw_test::TestRequest::get()
+            .uri(path)
+            .insert_header((header::CONNECTION, "Upgrade"))
+            .insert_header((header::UPGRADE, "websocket"))
+            .insert_header((header::SEC_WEBSOCKET_VERSION, "13"))
+            .insert_header((header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ=="))
+    }
+
+    #[actix_web::test]
+    async fn websocket_protocol_authentication_is_scoped_to_project_upgrades() {
+        let mut config = crate::Config::from_env();
+        config.artifacts_dir = std::env::temp_dir()
+            .join(uuid::Uuid::new_v4().to_string())
+            .display()
+            .to_string();
+        config.api_key = Some("test/key?".into());
+        config.login_username = Some("tester".into());
+        config.login_password = Some("test-password".into());
+        config.session_secret = Some("test-session".into());
+        let app = Arc::new(App::new(config).await.unwrap());
+        let project = app
+            .create_project(None, None, None, Default::default(), Default::default())
+            .await;
+        let api = aw_test::init_service(
+            actix_web::App::new()
+                .wrap(SessionMiddleware::new(
+                    CookieSessionStore::default(),
+                    session_signing_key("test-session"),
+                ))
+                .app_data(web::Data::new(app.clone()))
+                .configure(crate::web::configure),
+        )
+        .await;
+        let login = aw_test::TestRequest::post()
+            .uri("/v1/auth/login")
+            .set_json(serde_json::json!({"username": "tester", "password": "test-password"}))
+            .to_request();
+        let login = aw_test::call_service(&api, login).await;
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = login.response().cookies().next().unwrap().into_owned();
+        let key_offer = format!("autoforge.key.{}", URL_SAFE_NO_PAD.encode("test/key?"));
+        let protocols = format!("{WS_PROTOCOL}, {key_offer}");
+        for path in [
+            "/v1/projects/ws",
+            &format!("/v1/projects/{}/ws", project.id.0),
+        ] {
+            let valid =
+                upgrade(path).insert_header((header::SEC_WEBSOCKET_PROTOCOL, protocols.as_str()));
+            let response = aw_test::call_service(&api, valid.to_request()).await;
+            assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::SEC_WEBSOCKET_PROTOCOL)
+                    .unwrap(),
+                WS_PROTOCOL
+            );
+            for request in [
+                upgrade(path).insert_header((header::AUTHORIZATION, "Bearer test/key?")),
+                upgrade(path).cookie(cookie.clone()),
+            ] {
+                let response = aw_test::call_service(&api, request.to_request()).await;
+                assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+                assert!(!response
+                    .headers()
+                    .contains_key(header::SEC_WEBSOCKET_PROTOCOL));
+            }
+            for request in [
+                upgrade(path),
+                upgrade(&format!("{path}?access_token=test/key?")),
+                upgrade(path).insert_header((
+                    header::SEC_WEBSOCKET_PROTOCOL,
+                    "autoforge.v1, autoforge.key.d3Jvbmc",
+                )),
+                upgrade(path).insert_header((header::SEC_WEBSOCKET_PROTOCOL, key_offer.as_str())),
+                aw_test::TestRequest::get()
+                    .uri(path)
+                    .insert_header((header::SEC_WEBSOCKET_PROTOCOL, protocols.as_str())),
+            ] {
+                assert_eq!(
+                    aw_test::call_service(&api, request.to_request())
+                        .await
+                        .status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+        }
+        for path in ["/v1/projects", &format!("/v1/projects/{}", project.id.0)] {
+            let req =
+                upgrade(path).insert_header((header::SEC_WEBSOCKET_PROTOCOL, protocols.as_str()));
+            assert_eq!(
+                aw_test::call_service(&api, req.to_request()).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        tokio::fs::remove_dir_all(app.media.base_dir())
+            .await
+            .unwrap();
     }
 }
